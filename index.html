@@ -162,7 +162,7 @@
       position: absolute;
       bottom: calc(100% + 0.5rem);
       right: 0;
-      min-width: 12.5rem;
+      min-width: 13.5rem;
       background: #ffffff;
       border: 1px solid #e2e8f0;
       border-radius: 12px;
@@ -229,7 +229,7 @@
       <span id="pointsCount">0 puntos guardados</span>
     </div>
     <div class="info-note">
-      Nota PWA: con pantalla bloqueada o app en segundo plano el navegador puede pausar el GPS; al volver se abre un tramo nuevo sin unir huecos.
+      Nota PWA: borrar datos del sitio limpia el rastro en el navegador. Exporta un archivo .json desde el menú ⋮ para conservarlo.
     </div>
     <div class="buttons">
       <button id="toggleBtn">Grabar ruta</button>
@@ -238,12 +238,14 @@
         <button id="menuBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="moreMenu" title="Más opciones">⋮</button>
         <div id="moreMenu" class="dropdown-menu" role="menu">
           <button id="searchBtn" class="menu-item" type="button" role="menuitem">Buscar lugar</button>
+          <button id="exportBtn" class="menu-item" type="button" role="menuitem">Exportar ruta (.json)</button>
+          <button id="importBtn" class="menu-item" type="button" role="menuitem">Importar ruta (.json)</button>
           <button id="clearBtn" class="menu-item danger" type="button" role="menuitem">Borrar ruta</button>
         </div>
       </div>
     </div>
+    <input id="importFileInput" type="file" accept=".json,application/json" hidden>
   </div>
-
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script>
     const errorBanner = document.getElementById('errorBanner');
@@ -262,18 +264,45 @@
       const STORAGE_KEY = 'microapp_gps_ruta_v2';
       const LEGACY_STORAGE_KEY = 'microapp_gps_ruta_v1';
       const RECORDING_STATE_KEY = 'histonav_recording_state_v1';
+      const ROUTE_FILE_SCHEMA_VERSION = 1;
+
+      function normalizeSegments(raw) {
+        if (!Array.isArray(raw)) return [];
+        return raw
+          .map(seg => {
+            if (!Array.isArray(seg)) return [];
+            return seg
+              .map(pt => {
+                if (!Array.isArray(pt) || pt.length < 2) return null;
+                const lat = Number(pt[0]);
+                const lon = Number(pt[1]);
+                return Number.isFinite(lat) && Number.isFinite(lon) ? [lat, lon] : null;
+              })
+              .filter(Boolean);
+          })
+          .filter(seg => seg.length > 0);
+      }
+
+      function persistSegments(segs) {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(segs));
+        } catch (_) {}
+      }
 
       function loadSegments() {
-        const rawV2 = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
-        if (Array.isArray(rawV2)) {
-          return rawV2.filter(seg => Array.isArray(seg) && seg.length > 0);
-        }
-        const rawV1 = JSON.parse(localStorage.getItem(LEGACY_STORAGE_KEY) || 'null');
-        if (Array.isArray(rawV1) && rawV1.length > 0) {
-          const migrated = Array.isArray(rawV1[0]?.[0]) ? rawV1 : [rawV1];
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
-          return migrated;
-        }
+        try {
+          const rawV2 = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+          if (Array.isArray(rawV2)) {
+            return normalizeSegments(rawV2);
+          }
+          const rawV1 = JSON.parse(localStorage.getItem(LEGACY_STORAGE_KEY) || 'null');
+          if (Array.isArray(rawV1) && rawV1.length > 0) {
+            const candidate = Array.isArray(rawV1[0]?.[0]) ? rawV1 : [rawV1];
+            const migrated = normalizeSegments(candidate);
+            persistSegments(migrated);
+            return migrated;
+          }
+        } catch (_) {}
         return [];
       }
 
@@ -395,7 +424,7 @@
         const last = currentSegment[currentSegment.length - 1];
         if (!last || distanceMeters(last[0], last[1], latlng[0], latlng[1]) >= 10) {
           currentSegment.push(latlng);
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(segments));
+          persistSegments(segments);
           routeLayers[routeLayers.length - 1].addLatLng(latlng);
           updatePointsText();
         }
@@ -473,6 +502,36 @@
         btn.classList.remove('stop');
         setStatus('En pausa', false);
         startIdleLocationWatch();
+      }
+
+      function exportRouteFile() {
+        const payload = {
+          app: 'HistoNav',
+          schemaVersion: ROUTE_FILE_SCHEMA_VERSION,
+          exportedAt: new Date().toISOString(),
+          segments
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const dateTag = new Date().toISOString().slice(0, 10);
+        a.href = url;
+        a.download = `histonav-ruta-${dateTag}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+
+      function parseImportedSegments(data) {
+        if (Array.isArray(data)) {
+          const candidate = Array.isArray(data[0]?.[0]) ? data : [data];
+          return normalizeSegments(candidate);
+        }
+        if (data && typeof data === 'object' && Array.isArray(data.segments)) {
+          return normalizeSegments(data.segments);
+        }
+        return null;
       }
 
       // Buscador de lugares (Nominatim / OpenStreetMap)
@@ -593,6 +652,7 @@
 
       const menuBtn = document.getElementById('menuBtn');
       const moreMenu = document.getElementById('moreMenu');
+      const importFileInput = document.getElementById('importFileInput');
 
       function setMenuOpen(open) {
         moreMenu.classList.toggle('open', open);
@@ -620,6 +680,49 @@
       document.getElementById('searchBtn').addEventListener('click', () => {
         setMenuOpen(false);
         openSearchModal();
+      });
+
+      document.getElementById('exportBtn').addEventListener('click', () => {
+        setMenuOpen(false);
+        hideError();
+        if (!totalPoints()) {
+          showError('No hay puntos guardados para exportar.');
+          return;
+        }
+        exportRouteFile();
+      });
+
+      document.getElementById('importBtn').addEventListener('click', () => {
+        setMenuOpen(false);
+        importFileInput.value = '';
+        importFileInput.click();
+      });
+
+      importFileInput.addEventListener('change', async (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const parsed = JSON.parse(text);
+          const importedSegments = parseImportedSegments(parsed);
+          if (!importedSegments) {
+            showError('El archivo JSON no tiene un formato de ruta válido.');
+            return;
+          }
+          segments = importedSegments;
+          currentSegment = null;
+          persistSegments(segments);
+          rebuildLayers();
+          updatePointsText();
+          hideError();
+          const last = getLastPoint();
+          if (last) {
+            hasCenteredOnUser = true;
+            map.setView(last, 16);
+          }
+        } catch (_) {
+          showError('No se pudo leer el archivo de ruta.');
+        }
       });
 
       document.getElementById('toggleBtn').addEventListener('click', () => {
