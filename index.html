@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Mapa GPS - Prototipo 1.1</title>
+  <link rel="manifest" href="./manifest.json">
+  <meta name="theme-color" content="#2563eb">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      overflow: hidden;
+      background: #0f172a;
+    }
+    #map { flex: 1; width: 100%; z-index: 1; }
+    .panel {
+      background: #ffffff;
+      padding: 0.9rem 1rem calc(0.9rem + env(safe-area-inset-bottom));
+      box-shadow: 0 -4px 15px rgba(0, 0, 0, 0.12);
+      z-index: 2;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+    .status { display: flex; justify-content: space-between; align-items: center; font-size: 0.85rem; color: #475569; }
+    .badge { padding: 0.25rem 0.6rem; border-radius: 999px; font-weight: 600; font-size: 0.75rem; background: #e2e8f0; color: #334155; }
+    .badge.recording { background: #dcfce7; color: #166534; }
+    .buttons { display: flex; gap: 0.5rem; }
+    button { flex: 1; padding: 0.75rem 0.5rem; border: none; border-radius: 10px; font-size: 0.9rem; font-weight: 600; cursor: pointer; }
+    #toggleBtn { background: #2563eb; color: #fff; flex: 2; }
+    #toggleBtn.stop { background: #dc2626; }
+    #centerBtn { background: #f1f5f9; color: #1e293b; }
+    #clearBtn { background: #fef2f2; color: #b91c1c; }
+    .error-banner {
+      display: none; background: #fef2f2; color: #991b1b; border: 1px solid #fecaca;
+      padding: 0.5rem 0.75rem; border-radius: 8px; font-size: 0.8rem;
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div class="panel">
+    <div id="errorBanner" class="error-banner"></div>
+    <div class="status">
+      <span id="statusBadge" class="badge">En espera</span>
+      <span id="pointsCount">0 puntos guardados</span>
+    </div>
+    <div class="buttons">
+      <button id="toggleBtn">Grabar ruta</button>
+      <button id="centerBtn">Centrar</button>
+      <button id="clearBtn">Borrar</button>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const errorBanner = document.getElementById('errorBanner');
+    function showError(msg) {
+      errorBanner.textContent = msg;
+      errorBanner.style.display = 'block';
+    }
+    function hideError() {
+      errorBanner.textContent = '';
+      errorBanner.style.display = 'none';
+    }
+
+    if (typeof L === 'undefined') {
+      showError('No se pudo cargar Leaflet (revisa tu conexión, bloqueadores o abre el archivo en Chrome).');
+    } else {
+      const STORAGE_KEY = 'microapp_gps_ruta_v2';
+      const LEGACY_STORAGE_KEY = 'microapp_gps_ruta_v1';
+
+      function loadSegments() {
+        const rawV2 = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+        if (Array.isArray(rawV2)) {
+          return rawV2.filter(seg => Array.isArray(seg) && seg.length > 0);
+        }
+        const rawV1 = JSON.parse(localStorage.getItem(LEGACY_STORAGE_KEY) || 'null');
+        if (Array.isArray(rawV1) && rawV1.length > 0) {
+          return Array.isArray(rawV1[0]?.[0]) ? rawV1 : [rawV1];
+        }
+        return [];
+      }
+
+      let segments = loadSegments();
+      let currentSegment = null;
+      const routeLayers = [];
+      let isRecording = false, watchId = null, userMarker = null;
+
+      function getLastPoint() {
+        for (let i = segments.length - 1; i >= 0; i--) {
+          if (segments[i].length) return segments[i][segments[i].length - 1];
+        }
+        return null;
+      }
+
+      const lastSavedPoint = getLastPoint();
+      const initialCenter = lastSavedPoint || [40.4168, -3.7038];
+      const map = L.map('map').setView(initialCenter, lastSavedPoint ? 16 : 6);
+
+      const tiles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap'
+      });
+      tiles.on('tileerror', () => {
+        showError('El mapa no pudo descargar las teselas. Prueba en Chrome con conexión o sube a Netlify HTTPS.');
+      });
+      tiles.addTo(map);
+
+      const routeGroup = L.layerGroup().addTo(map);
+      const lineStyle = {
+        color: '#2563eb',
+        weight: 10,
+        opacity: 1,
+        lineCap: 'round',
+        lineJoin: 'round'
+      };
+
+      function addSegmentLayer(points) {
+        const polyline = L.polyline(points, lineStyle).addTo(routeGroup);
+        routeLayers.push(polyline);
+        return polyline;
+      }
+
+      segments.forEach(seg => addSegmentLayer(seg));
+
+      const totalPoints = () => segments.reduce((acc, seg) => acc + seg.length, 0);
+      const updatePointsText = () => {
+        document.getElementById('pointsCount').textContent = `${totalPoints()} puntos guardados`;
+      };
+      updatePointsText();
+
+      const setStatus = (text, recording = false) => {
+        const badge = document.getElementById('statusBadge');
+        badge.textContent = text;
+        badge.className = recording ? 'badge recording' : 'badge';
+      };
+
+      const distanceMeters = (lat1, lon1, lat2, lon2) => {
+        const R = 6371000, toRad = x => x * Math.PI / 180;
+        const dLat = toRad(lat2 - lat1), dLon = toRad(lon2 - lon1);
+        const a = Math.sin(dLat/2)**2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon/2)**2;
+        return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      };
+
+      function onPositionUpdate(pos) {
+        hideError();
+        const latlng = [pos.coords.latitude, pos.coords.longitude];
+        if (!userMarker) {
+          userMarker = L.circleMarker(latlng, { radius: 8, color: '#fff', weight: 2, fillColor: '#10b981', fillOpacity: 1 }).addTo(map);
+          map.setView(latlng, 16);
+        } else {
+          userMarker.setLatLng(latlng);
+        }
+        if (!isRecording) return;
+
+        if (!currentSegment) {
+          currentSegment = [];
+          segments.push(currentSegment);
+          addSegmentLayer(currentSegment);
+        }
+
+        const last = currentSegment[currentSegment.length - 1];
+        if (!last || distanceMeters(last[0], last[1], latlng[0], latlng[1]) >= 10) {
+          currentSegment.push(latlng);
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(segments));
+          routeLayers[routeLayers.length - 1].addLatLng(latlng);
+          updatePointsText();
+        }
+      }
+
+      function stopRecording() {
+        isRecording = false;
+        currentSegment = null;
+        const btn = document.getElementById('toggleBtn');
+        btn.textContent = 'Grabar ruta';
+        btn.classList.remove('stop');
+        setStatus('En pausa', false);
+        if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+      }
+
+      document.getElementById('toggleBtn').addEventListener('click', () => {
+        if (isRecording) return stopRecording();
+        if (!navigator.geolocation) return showError('Tu navegador no soporta geolocalización.');
+        currentSegment = null;
+        isRecording = true;
+        const btn = document.getElementById('toggleBtn');
+        btn.textContent = 'Pausar ruta';
+        btn.classList.add('stop');
+        setStatus('Grabando...', true);
+        watchId = navigator.geolocation.watchPosition(onPositionUpdate, err => {
+          showError('GPS: ' + err.message + ' (en móvil suele exigir HTTPS).');
+          stopRecording();
+        }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 });
+      });
+
+      document.getElementById('centerBtn').addEventListener('click', () => {
+        const last = getLastPoint();
+        if (userMarker) map.setView(userMarker.getLatLng(), 16);
+        else if (last) map.setView(last, 16);
+        else navigator.geolocation?.getCurrentPosition(pos => map.setView([pos.coords.latitude, pos.coords.longitude], 16));
+      });
+
+      document.getElementById('clearBtn').addEventListener('click', () => {
+        if (confirm('¿Seguro que quieres borrar toda la ruta guardada?')) {
+          segments = [];
+          currentSegment = null;
+          routeLayers.length = 0;
+          localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+          routeGroup.clearLayers();
+          updatePointsText();
+        }
+      });
+    }
+  </script>
+  <script>
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./sw.js").catch(() => {});
+      });
+    }
+  </script>
+</body>
+</html>
